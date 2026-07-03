@@ -127,6 +127,10 @@ enum RemoteClientCommand {
         request: Box<ClientRequest>,
         response_tx: oneshot::Sender<IoResult<RequestResult>>,
     },
+    RawRequest {
+        request: JSONRPCRequest,
+        response_tx: oneshot::Sender<IoResult<RequestResult>>,
+    },
     Notify {
         notification: ClientNotification,
         response_tx: oneshot::Sender<IoResult<()>>,
@@ -399,6 +403,37 @@ impl RemoteAppServerClient {
                                     break;
                                 }
                             }
+                            RemoteClientCommand::RawRequest { request, response_tx } => {
+                                let request_id = request.id.clone();
+                                if pending_requests.contains_key(&request_id) {
+                                    let _ = response_tx.send(Err(IoError::new(
+                                        ErrorKind::InvalidInput,
+                                        format!("duplicate remote app-server request id `{request_id}`"),
+                                    )));
+                                    continue;
+                                }
+                                pending_requests.insert(request_id.clone(), response_tx);
+                                if let Err(err) = stream
+                                    .send_message(JSONRPCMessage::Request(request), &endpoint)
+                                    .await
+                                {
+                                    let err_message = err.to_string();
+                                    let message = format!(
+                                        "remote app server at `{endpoint}` write failed: {err_message}"
+                                    );
+                                    if let Some(response_tx) = pending_requests.remove(&request_id) {
+                                        let _ = response_tx.send(Err(err));
+                                    }
+                                    let _ = deliver_event(
+                                        &event_tx,
+                                        AppServerEvent::Disconnected {
+                                            message: message.clone(),
+                                        },
+                                    );
+                                    worker_exit_error = Some((ErrorKind::BrokenPipe, message));
+                                    break;
+                                }
+                            }
                             RemoteClientCommand::Notify { notification, response_tx } => {
                                 let result = stream.send_message(
                                     JSONRPCMessage::Notification(
@@ -606,6 +641,28 @@ impl RemoteAppServerClient {
         })?
     }
 
+    pub async fn request_raw(&self, request: JSONRPCRequest) -> IoResult<RequestResult> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.command_tx
+            .send(RemoteClientCommand::RawRequest {
+                request,
+                response_tx,
+            })
+            .await
+            .map_err(|_| {
+                IoError::new(
+                    ErrorKind::BrokenPipe,
+                    "remote app-server worker channel is closed",
+                )
+            })?;
+        response_rx.await.map_err(|_| {
+            IoError::new(
+                ErrorKind::BrokenPipe,
+                "remote app-server request channel is closed",
+            )
+        })?
+    }
+
     pub async fn request_typed<T>(&self, request: ClientRequest) -> Result<T, TypedRequestError>
     where
         T: DeserializeOwned,
@@ -742,6 +799,28 @@ impl RemoteAppServerRequestHandle {
         self.command_tx
             .send(RemoteClientCommand::Request {
                 request: Box::new(request),
+                response_tx,
+            })
+            .await
+            .map_err(|_| {
+                IoError::new(
+                    ErrorKind::BrokenPipe,
+                    "remote app-server worker channel is closed",
+                )
+            })?;
+        response_rx.await.map_err(|_| {
+            IoError::new(
+                ErrorKind::BrokenPipe,
+                "remote app-server request channel is closed",
+            )
+        })?
+    }
+
+    pub async fn request_raw(&self, request: JSONRPCRequest) -> IoResult<RequestResult> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.command_tx
+            .send(RemoteClientCommand::RawRequest {
+                request,
                 response_tx,
             })
             .await

@@ -38,6 +38,7 @@ use codex_app_server_protocol::ConfigWarningNotification;
 use codex_app_server_protocol::InitializeCapabilities;
 use codex_app_server_protocol::InitializeParams;
 use codex_app_server_protocol::JSONRPCErrorError;
+use codex_app_server_protocol::JSONRPCRequest;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::Result as JsonRpcResult;
 use codex_app_server_protocol::ServerNotification;
@@ -639,6 +640,10 @@ impl InProcessAppServerClient {
         })?
     }
 
+    pub async fn request_raw(&self, request: JSONRPCRequest) -> IoResult<RequestResult> {
+        Err(raw_request_not_supported_error(&request.method))
+    }
+
     /// Sends a typed client request and decodes the successful response body.
     ///
     /// This still deserializes from a JSON value produced by app-server's
@@ -818,6 +823,10 @@ impl InProcessAppServerRequestHandle {
         })?
     }
 
+    pub async fn request_raw(&self, request: JSONRPCRequest) -> IoResult<RequestResult> {
+        Err(raw_request_not_supported_error(&request.method))
+    }
+
     pub async fn request_typed<T>(&self, request: ClientRequest) -> Result<T, TypedRequestError>
     where
         T: DeserializeOwned,
@@ -847,6 +856,13 @@ impl AppServerRequestHandle {
         }
     }
 
+    pub async fn request_raw(&self, request: JSONRPCRequest) -> IoResult<RequestResult> {
+        match self {
+            Self::InProcess(handle) => handle.request_raw(request).await,
+            Self::Remote(handle) => handle.request_raw(request).await,
+        }
+    }
+
     pub async fn request_typed<T>(&self, request: ClientRequest) -> Result<T, TypedRequestError>
     where
         T: DeserializeOwned,
@@ -863,6 +879,13 @@ impl AppServerClient {
         match self {
             Self::InProcess(client) => client.request(request).await,
             Self::Remote(client) => client.request(request).await,
+        }
+    }
+
+    pub async fn request_raw(&self, request: JSONRPCRequest) -> IoResult<RequestResult> {
+        match self {
+            Self::InProcess(client) => client.request_raw(request).await,
+            Self::Remote(client) => client.request_raw(request).await,
         }
     }
 
@@ -925,6 +948,13 @@ impl AppServerClient {
             Self::Remote(client) => AppServerRequestHandle::Remote(client.request_handle()),
         }
     }
+}
+
+fn raw_request_not_supported_error(method: &str) -> IoError {
+    IoError::new(
+        ErrorKind::InvalidInput,
+        format!("raw app-server request `{method}` is only supported by remote clients"),
+    )
 }
 
 /// Extracts the JSON-RPC method name for diagnostics without extending the
